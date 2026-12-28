@@ -1,106 +1,241 @@
-"""Интерактивная демонстрация на учебном CSV. Запуск — python bot.py."""
+"""Интерактивная сводка и приём поставок. Запуск — python bot.py."""
 
 import logging
+import os
+import re
+import secrets
+import sqlite3
 import time
+from html import escape
+from pathlib import Path
 
-from main import ROOT, ask_gemini, settings, telegram
-from sales import read_sales, render
+from inventory import Inventory, normalize, quantity
+from main import ROOT, ask_gemini, send_csv, settings, telegram
+from sales import number, read_sales, render
 
-# Данные для модели берём из учебного файла. Текст из чата в запрос не попадает.
-SCENARIOS = {
-    "report": ("Сводка", "", {}),
-    "restock": ("После поставки", "Контейнеры — 70 шт. вместо 15. Запас на 7 дней.",
-                {("2026-10-06", "BOX-01"): {"stock": 70}}),
-    "spike": ("Рост расходов", "Реклама свечей за 6 октября — 6 000 ₽ вместо 2 100 ₽. ДРР за день — 57,7%.",
-              {("2026-10-06", "CANDLE-02"): {"ad_spend": 6000}}),
-}
 COMMANDS = {
-    "report": "Сводка за 6 октября",
-    "restock": "После поставки контейнеров",
-    "spike": "Рост расходов на рекламу свечей",
+    "report": "Сводка с учётом поставок",
+    "supply": "Принять поставку",
+    "stock": "Остатки по товарам",
+    "csv": "Скачать таблицу",
     "rules": "Расчёты за 4–6 октября",
+    "restock": "Пример с поставкой 55 контейнеров",
+    "spike": "Пример с ростом расходов на рекламу",
 }
+SCENARIOS = ("report", "restock", "spike")
+QUICK = (10, 50, 100)
 
 
-def calculations(scenario):
-    stock = "70 шт. / 10 в день = 7 дней" if scenario == "restock" else "15 шт. / 10 в день = 1,5 дня"
+def scenario_changes(name, stock):
+    if name == "restock":
+        return {("2026-10-06", "BOX-01"): {"stock": stock["BOX-01"] + 55}}
+    if name == "spike":
+        return {("2026-10-06", "CANDLE-02"): {"ad_spend": 6000}}
+    return {}
+
+
+def calculations(scenario, stock):
+    boxes = stock["BOX-01"] + (55 if scenario == "restock" else 0)
     spend = "10 500 ₽ / 30 000 ₽ = 35%" if scenario == "spike" else "6 600 ₽ / 30 000 ₽ = 22%"
     return (
         "<b>Расчёты за 4–6 октября</b>\n\n"
-        f"<b>Запас контейнеров</b>\n{stock}. Минимум — 7 дней.\n\n"
+        f"<b>Контейнеры</b>\nНа складе {number(boxes)} шт., в среднем 10 заказов в день.\n"
+        f"Запас в днях — {number(boxes / 10)}. Минимум — 7.\n\n"
         "<b>Доля рекламных расходов</b> (цель 15%)\n"
         f"Свечи — {spend}.\n"
         "Вазы — 1 300 ₽ / 10 000 ₽ = 13%.\n\n"
-        "<b>Полотенца</b>\n"
+        f"<b>Полотенца</b> · на складе {number(stock['TOWEL-03'])} шт.\n"
         "4 и 5 октября — 18 и 22 заказа, в среднем 20.\n"
         "6 октября — 12 заказов (−40%). Порог — 30%."
     )
 
 
+def button(text, data):
+    return {"text": text, "callback_data": data}
+
+
 def keyboard(current):
-    if current == "rules" or current.startswith("rules:"):
+    if current.partition(":")[0] == "rules":
         back = current.partition(":")[2] or "report"
-        return {"inline_keyboard": [[{"text": "К сводке", "callback_data": back}]]}
-    rows = []
-    if current != "report":
-        rows.append([{"text": "Исходная сводка", "callback_data": "report"}])
-    rows.append([{"text": SCENARIOS[k][0], "callback_data": k}
-                 for k in ("restock", "spike") if k != current])
-    rows.append([{"text": "Расчёты", "callback_data": f"rules:{current}"}])
+        return {"inline_keyboard": [[button("К сводке", back)]]}
+    if current == "report":
+        rows = [[button("Принять поставку", "supply"), button("Остатки", "stock")],
+                [button("Примеры", "examples"), button("Расчёты", "rules:report")]]
+    else:
+        rows = [[button("К сводке", "report"), button("Расчёты", f"rules:{current}")]]
     return {"inline_keyboard": rows}
 
 
 class Demo:
-    def __init__(self, token, key):
+    def __init__(self, token, key, state=None):
         self.token = token
         self.key = key
         self.cache = {}
+        self.pending = {}
+        folder = state or Path(os.environ.get("STATE_DIRECTORY") or ROOT / "reports/shops")
+        self.inventory = Inventory(ROOT / "data/sales.csv", folder)
 
-    def page(self, name):
-        if name.partition(":")[0] == "rules":
-            return calculations(name.partition(":")[2] or "report")
-        # Учебные данные одинаковы для всех. В кэше нет переписки и идентификаторов.
+    def recommendations(self, alerts):
+        # Кэшируем только коды действий. Остатки и текст всегда берём из текущей таблицы.
+        if not alerts:
+            return {}
+        key = tuple((a.sku, a.facts, a.choices, tuple(a.orders), tuple(a.daily_ads)) for a in alerts)
         now = time.monotonic()
-        if name in self.cache and self.cache[name][0] > now:
-            return self.cache[name][1]
-        _, note, changes = SCENARIOS[name]
-        day, count, alerts = read_sales(ROOT / "data/sales.csv", changes)
+        if key in self.cache and self.cache[key][0] > now:
+            return self.cache[key][1]
         try:
-            actions = ask_gemini(alerts, self.key)
-            ttl = 86400
+            actions, ttl = ask_gemini(alerts, self.key), 86400
         except (ValueError, OSError) as exc:
             logging.warning("Сводка по правилам. %s", exc)
             actions, ttl = {}, 3600
+        if len(self.cache) >= 64:
+            self.cache.pop(next(iter(self.cache)))
+        self.cache[key] = (now + ttl, actions)
+        return actions
+
+    def page(self, name, chat=0):
+        path, stock = self.inventory.table(chat)
+        if name.partition(":")[0] == "rules":
+            return calculations(name.partition(":")[2] or "report", stock)
+        changes = scenario_changes(name, stock)
+        day, count, alerts = read_sales(path, changes)
+        actions = self.recommendations(alerts)
+        for a in alerts:
+            shown = changes.get((day.isoformat(), a.sku), {}).get("stock", stock[a.sku])
+            if a.rank[0] != 0 and shown != self.inventory.initial[a.sku]:
+                a.facts = f"На складе {number(shown)} шт. " + a.facts
         text = render(day, count, alerts, actions, html=True)
-        if note:
-            text = note + "\n\n" + text
-        self.cache[name] = now + ttl, text
+        if name == "restock":
+            return f"Пример · Ещё 55 контейнеров\n\n{text}"
+        if name == "spike":
+            return f"Пример · Расходы на свечи выросли с 2 100 до 6 000 ₽. ДРР за день — 57,7%.\n\n{text}"
         return text
+
+    def products(self, chat, title="Какой товар поступил?"):
+        stock = self.inventory.table(chat)[1]
+        choices = [button(f"{name} · {number(stock[sku])}", f"pick:{sku}")
+                   for sku, name in self.inventory.catalog.items()]
+        rows = [choices[i:i+2] for i in range(0, len(choices), 2)]
+        rows.append([button("Отмена", "report")])
+        return title + "\n\nНапример, «поставка полотенца 50 штук».", rows
+
+    def choose_quantity(self, chat, sku):
+        token = secrets.token_hex(6)
+        self.pending[chat] = (sku, token, time.monotonic() + 600)
+        stock = self.inventory.table(chat)[1][sku]
+        label = escape(self.inventory.catalog[sku])
+        text = f"<b>{label}</b> · на складе {number(stock)} шт.\n\nСколько поступило? Выберите или напишите число."
+        return text, [[button(f"+{q}", f"qty:{token}:{q}") for q in QUICK],
+                      [button("Другой товар", "supply"), button("Отмена", "report")]]
+
+    def receive(self, chat, event, sku, qty):
+        added = self.inventory.receive(chat, event, sku, qty)
+        self.pending.pop(chat, None)
+        current = self.inventory.table(chat)[1][sku]
+        if added:
+            title = escape(self.inventory.catalog[sku])
+            note = f"<b>{title}</b> · поставка принята\n{number(current - qty)} + {number(qty)} = {number(current)} шт."
+        else:
+            note = "Эта поставка уже учтена."
+        return note + "\n\n" + self.page("report", chat), keyboard("report")["inline_keyboard"]
+
+    def selection(self, chat):
+        pending = self.pending.get(chat)
+        if pending and time.monotonic() >= pending[2]:
+            self.pending.pop(chat)
+            return None
+        return pending
+
+    def route(self, chat, name, message):
+        pending = self.selection(chat)
+        if name.startswith("qty:"):
+            _, _, amount = name.rpartition(":")
+            if pending and name in {f"qty:{pending[1]}:{q}" for q in QUICK}:
+                return self.receive(chat, "pick:" + pending[1], pending[0], int(amount))
+            return None
+        if name == "amount":
+            if not pending:
+                return self.products(chat, "Сначала выберите товар.")
+            try:
+                qty = quantity(message["text"])
+            except ValueError as exc:
+                return str(exc), [[button("Отмена", "report")]]
+            return self.receive(chat, f"msg:{message['message_id']}", pending[0], qty)
+        self.pending.pop(chat, None)
+        if name.startswith("pick:"):
+            sku = name.partition(":")[2]
+            if sku in self.inventory.catalog:
+                return self.choose_quantity(chat, sku)
+            return None
+        if name == "supply":
+            parts = re.split(r"[\s,:]+", message.get("text", "").strip(), maxsplit=1)
+            if len(parts) < 2 or not parts[1]:
+                return self.products(chat)
+            sku = self.inventory.lookup.get(normalize(parts[1]))
+            if sku:
+                return self.choose_quantity(chat, sku)
+            try:
+                sku, qty = self.inventory.parse(parts[1])
+            except ValueError as exc:
+                return self.products(chat, str(exc))
+            return self.receive(chat, f"msg:{message['message_id']}", sku, qty)
+        if name == "stock":
+            stock = self.inventory.table(chat)[1]
+            lines = [f"{escape(title)} — {number(stock[sku])} шт." for sku, title in self.inventory.catalog.items()]
+            return "<b>Остатки на 6 октября</b>\n\n" + "\n".join(lines), [
+                [button("Принять поставку", "supply"), button("Скачать CSV", "csv")],
+                [button("К сводке", "report")]]
+        if name == "examples":
+            return "Как изменится сводка?", [
+                [button("Ещё 55 контейнеров", "restock")],
+                [button("Рост расходов на рекламу", "spike")],
+                [button("К сводке", "report")]]
+        if name in COMMANDS or name in {f"rules:{k}" for k in SCENARIOS}:
+            return self.page(name, chat), keyboard(name)["inline_keyboard"]
+        return None
 
     def handle(self, update):
         callback = update.get("callback_query")
         message = (callback or update).get("message", {})
         chat = message.get("chat", {})
         sender = (callback or message).get("from", {})
-        if chat.get("type") != "private" or sender.get("is_bot") or sender.get("id") != chat.get("id"):
+        uid = chat.get("id")
+        if chat.get("type") != "private" or not uid or sender.get("is_bot") or sender.get("id") != uid:
             return
         if callback:
-            name = callback.get("data")
+            name = callback.get("data") or ""
+            ack = {"callback_query_id": callback["id"]}
+            if name.startswith("qty:"):
+                pending = self.selection(uid)
+                if not pending or name.split(":")[1] != pending[1]:
+                    ack["text"] = "Этот выбор уже недействителен. Выберите товар заново."
             try:
-                telegram(self.token, "answerCallbackQuery", {"callback_query_id": callback["id"]})
+                telegram(self.token, "answerCallbackQuery", ack)
             except ValueError:
-                logging.warning("Кнопка устарела, обновляю сообщение.")
+                logging.warning("Не удалось подтвердить нажатие кнопки.")
         else:
-            command = message.get("text", "").strip().split(" ", 1)[0].split("@", 1)[0]
-            if not command.startswith("/"):
-                return
-            name = command[1:].lower()
-            if name == "start":
+            text = normalize(message.get("text", ""))
+            command = re.split(r"[\s,:]+", text, 1)[0].split("@", 1)[0]
+            if command in ("поставка", "/supply", "/delivery"):
+                name = "supply"
+            elif command in ("/start", "/report", "сводка"):
                 name = "report"
-        if name not in COMMANDS and name not in {f"rules:{k}" for k in SCENARIOS}:
+            elif command == "остатки":
+                name = "stock"
+            elif command.startswith("/") and command[1:] in COMMANDS:
+                name = command[1:]
+            elif text and (self.selection(uid) or re.fullmatch(r"[+-]?[0-9]+", text)):
+                name = "amount"
+            else:
+                return
+        if name == "csv":
+            return send_csv(self.token, uid, self.inventory.table(uid)[0])
+        view = self.route(uid, name, {} if callback else message)
+        if view is None:
             return
-        body = {"chat_id": chat["id"], "text": self.page(name),
-                "parse_mode": "HTML", "reply_markup": keyboard(name)}
+        text, rows = view
+        body = {"chat_id": uid, "text": text, "parse_mode": "HTML",
+                "reply_markup": {"inline_keyboard": rows}}
         if callback:
             body["message_id"] = message["message_id"]
             return telegram(self.token, "editMessageText", body)
@@ -124,7 +259,7 @@ class Demo:
                 offset = update["update_id"] + 1
                 try:
                     self.handle(update)
-                except (OSError, ValueError, KeyError) as exc:
+                except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
                     logging.warning("Не удалось ответить. %s", type(exc).__name__)
 
 

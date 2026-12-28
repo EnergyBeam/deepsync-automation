@@ -1,5 +1,6 @@
 """Все тесты работают без сети, даже если на машине настроена отправка."""
 
+import csv
 import io
 import json
 import shutil
@@ -56,11 +57,11 @@ class SalesTests(unittest.TestCase):
         self.assertEqual(alert.choices, ("queries",))
 
     def test_bids_require_a_new_daily_high(self):
-        alerts = read_sales(CSV, bot.SCENARIOS["restock"][2])[2]
+        alerts = read_sales(CSV, bot.scenario_changes("restock", {"BOX-01": 15}))[2]
         wrong = {**EXPECTED, "BOX-01": "bids"}
         with self.assertRaisesRegex(ValueError, "BOX-01"):
             main.validate_actions(json.dumps(wrong), alerts)
-        alerts = read_sales(CSV, bot.SCENARIOS["spike"][2])[2]
+        alerts = read_sales(CSV, bot.scenario_changes("spike", {}))[2]
         changed = {**EXPECTED, "CANDLE-02": "bids"}
         self.assertEqual(main.validate_actions(json.dumps(changed), alerts), changed)
 
@@ -199,7 +200,10 @@ class DeliveryTests(unittest.TestCase):
 
 class DemoTests(unittest.TestCase):
     def setUp(self):
-        self.demo = bot.Demo("test-token", "test-key")
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name)
+        self.demo = bot.Demo("test-token", "test-key", self.folder)
 
     @staticmethod
     def command(uid, text):
@@ -237,10 +241,11 @@ class DemoTests(unittest.TestCase):
 
     def test_calculations_follow_selected_scenario(self):
         for scenario, expected in (("report", "6 600 ₽ / 30 000 ₽ = 22%"),
-                                   ("restock", "70 шт. / 10 в день = 7 дней"),
+                                   ("restock", "На складе 70 шт."),
                                    ("spike", "10 500 ₽ / 30 000 ₽ = 35%")):
             with self.subTest(scenario=scenario):
-                button = bot.keyboard(scenario)["inline_keyboard"][-1][0]
+                button = next(b for row in bot.keyboard(scenario)["inline_keyboard"]
+                              for b in row if b["callback_data"].startswith("rules:"))
                 callback = button["callback_data"]
                 self.assertIn(expected, self.demo.page(callback))
                 back = bot.keyboard(callback)["inline_keyboard"][0][0]
@@ -255,3 +260,103 @@ class DemoTests(unittest.TestCase):
             self.assertIn(ACTIONS["inbound"], self.demo.page("report"))
             self.assertNotIn("Gemini", self.demo.page("report"))
         self.assertEqual(ai.call_count, 3)
+
+
+class SupplyTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name)
+        self.demo = bot.Demo("test-token", "test-key", self.folder)
+        self.api = Mock(side_effect=lambda token, method, data: data)
+        for target, mock in (("bot.telegram", self.api), ("bot.ask_gemini", Mock(return_value={}))):
+            swap = patch(target, mock)
+            swap.start()
+            self.addCleanup(swap.stop)
+
+    def send(self, text, mid=1, uid=123):
+        update = DemoTests.command(uid, text)
+        update["message"]["message_id"] = mid
+        return self.demo.handle(update)
+
+    def click(self, data, uid=123):
+        return self.demo.handle({"callback_query": {
+            "id": "test", "from": {"id": uid}, "data": data,
+            "message": {"chat": {"id": uid, "type": "private"}, "message_id": 42}}})
+
+    def test_delivery_updates_only_last_stock_and_persists(self):
+        original = CSV.read_bytes()
+        reply = self.send("поставка полотенца 50 штук")
+        self.assertIn("222 + 50 = 272 шт.", reply["text"])
+        self.assertIn("−40%", reply["text"])
+        self.demo = bot.Demo("test-token", "test-key", self.folder)
+        path, stock = self.demo.inventory.table(123)
+        self.assertEqual(stock["TOWEL-03"], 272)
+        with path.open(encoding="utf-8-sig", newline="") as file:
+            rows = list(csv.DictReader(file))
+        self.assertEqual(len(rows), 36)
+        self.assertEqual([r["stock"] for r in rows if r["sku"] == "TOWEL-03"], ["256", "234", "272"])
+        self.assertEqual(sum(int(r["received"]) for r in rows), 50)
+        self.assertEqual(CSV.read_bytes(), original)
+        self.assertIn("272 шт.", self.send("/report")["text"])
+        self.assertIn("272 шт.", self.send("/rules")["text"])
+        self.assertIn("Полотенца — 272 шт.", self.send("/stock")["text"])
+        self.assertIn("Полотенца — 222 шт.", self.send("/stock", uid=456)["text"])
+
+    def test_replay_and_new_message(self):
+        self.send("Поставка: полотенец 50 шт.")
+        self.send("Поставка: полотенец 50 шт.")
+        self.send("поставка 3 полотенца", 2)
+        reply = self.send("/supply towel-03 7шт", 3)
+        self.assertIn("275 + 7 = 282 шт.", reply["text"])
+        self.assertEqual(self.demo.inventory.table(123)[1]["TOWEL-03"], 282)
+
+    def test_stock_warning_and_demo_refresh(self):
+        self.assertIn("1,5 дня", self.send("/start")["text"])
+        result = self.send("поставка контейнеры 55", 2)["text"]
+        self.assertNotIn("1,5 дня", result)
+        self.assertIn("18% при цели 15%", result)
+        self.assertIn("На складе 70 шт.", self.send("/report")["text"])
+        self.assertIn("На складе 70 шт.", self.send("/rules")["text"])
+        example = self.send("/restock")["text"]
+        self.assertIn("На складе 125 шт.", example)
+        self.assertNotIn("На складе 70 шт.", example)
+        self.assertIn("70 шт.", self.send("/spike")["text"])
+        self.assertIn("1,5 дня", self.send("/report", uid=456)["text"])
+        self.assertEqual(self.demo.inventory.table(123)[1]["BOX-01"], 70)
+
+    def test_invalid_supply_never_changes_stock(self):
+        for text in ("поставка конфеты 40", "Поставка полотенца -2", "поставка полотенца 0",
+                     "поставка кружки 3.5", "поставка полотенца 2 и часы 3", "поставка ../test 1"):
+            with self.subTest(text=text):
+                self.assertNotIn("поставка принята", self.send(text)["text"])
+        self.assertEqual(self.demo.inventory.table(123)[0], CSV)
+
+    def test_buttons_and_custom_amount(self):
+        pick = self.click("supply")["reply_markup"]["inline_keyboard"]
+        self.assertEqual(sum(len(row) for row in pick[:-1]), 12)
+        menu = self.click("pick:TOWEL-03")["reply_markup"]["inline_keyboard"]
+        button = menu[0][1]["callback_data"]
+        self.assertIsNone(self.click(button, 456))
+        self.assertIn("272 шт.", self.click(button)["text"])
+        self.click(button)
+        self.click("pick:TOWEL-03")
+        self.send("-8", 5)
+        self.assertIn("272 + 13 = 285", self.send("13", 6)["text"])
+        self.click("pick:TOWEL-03")
+        self.click("report")
+        self.send("200", 7)
+        self.assertEqual(self.demo.inventory.table(123)[1]["TOWEL-03"], 285)
+
+    @patch("main.post", return_value={"ok": True, "result": {"message_id": 20}})
+    def test_download_contains_personal_csv(self, post):
+        self.send("поставка полотенца 50 штук")
+        self.send("/csv")
+        _, endpoint, data, headers = post.call_args.args
+        self.assertTrue(endpoint.endswith("/sendDocument"))
+        self.assertIn("multipart/form-data", headers["Content-Type"])
+        self.assertIn(b'filename="sales.csv"', data)
+        self.assertIn(b"TOWEL-03,12,6000,480,272", data)
+        self.assertIn(self.demo.inventory.table(123)[0].read_bytes(), data)
+        self.click("csv", 456)
+        self.assertNotIn(b"TOWEL-03,12,6000,480,272", post.call_args.args[2])

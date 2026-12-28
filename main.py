@@ -5,6 +5,7 @@ import csv
 import http.client
 import json
 import os
+import secrets
 import sys
 import time
 from pathlib import Path
@@ -29,7 +30,8 @@ def settings():
 def post(host, path, body, headers=None):
     connection = http.client.HTTPSConnection(host, timeout=40 if path.endswith("/getUpdates") else 20)
     try:
-        connection.request("POST", path, json.dumps(body, ensure_ascii=False).encode(),
+        payload = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode()
+        connection.request("POST", path, payload,
                            {"Content-Type": "application/json", **(headers or {})})
         response = connection.getresponse()
         if response.status == 429:
@@ -103,13 +105,25 @@ def ask_gemini(alerts, key):
     return actions
 
 
-def telegram(token, method, data):
+def telegram(token, method, data, headers=None):
     if not token:
         raise ValueError("Задайте TELEGRAM_BOT_TOKEN в .env")
-    reply = post("api.telegram.org", f"/bot{token}/{method}", data)
+    reply = post("api.telegram.org", f"/bot{token}/{method}", data, headers)
     if reply.get("ok") is not True or "result" not in reply:
         raise ValueError("Telegram не подтвердил запрос")
     return reply["result"]
+
+
+def send_csv(token, chat, path):
+    boundary = secrets.token_hex(16)
+    prefix = (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{int(chat)}\r\n'
+        f'--{boundary}\r\nContent-Disposition: form-data; name="document"; filename="sales.csv"\r\n'
+        'Content-Type: text/csv; charset=utf-8\r\n\r\n'
+    )
+    body = prefix.encode() + path.read_bytes() + f"\r\n--{boundary}--\r\n".encode()
+    return telegram(token, "sendDocument", body,
+                    {"Content-Type": f"multipart/form-data; boundary={boundary}"})
 
 
 def chat_id(token, configured=None):
