@@ -233,7 +233,18 @@ class DemoTests(unittest.TestCase):
         self.demo.handle({"callback_query": query})
         self.assertEqual([c.args[1] for c in api.call_args_list], ["answerCallbackQuery", "editMessageText"])
         self.assertEqual(api.call_args.args[2]["message_id"], 45)
-        self.assertIn("ваз", api.call_args.args[2]["text"])
+        self.assertIn("Вазы — 1 300 ₽ / 10 000 ₽ = 13%", api.call_args.args[2]["text"])
+
+    def test_calculations_follow_selected_scenario(self):
+        for scenario, expected in (("report", "6 600 ₽ / 30 000 ₽ = 22%"),
+                                   ("restock", "70 шт. / 10 в день = 7 дней"),
+                                   ("spike", "10 500 ₽ / 30 000 ₽ = 35%")):
+            with self.subTest(scenario=scenario):
+                button = bot.keyboard(scenario)["inline_keyboard"][-1][0]
+                callback = button["callback_data"]
+                self.assertIn(expected, self.demo.page(callback))
+                back = bot.keyboard(callback)["inline_keyboard"][0][0]
+                self.assertEqual(back["callback_data"], scenario)
 
     @patch("bot.ask_gemini", side_effect=ValueError("HTTP 429"))
     def test_scenarios_are_independent_when_model_fails(self, ai):
@@ -241,5 +252,6 @@ class DemoTests(unittest.TestCase):
             self.assertNotIn("1,5 дня", self.demo.page("restock"))
             self.assertIn("35%", self.demo.page("spike"))
             self.assertIn("1,5 дня", self.demo.page("report"))
-            self.assertIn("по правилам", self.demo.page("report"))
+            self.assertIn(ACTIONS["inbound"], self.demo.page("report"))
+            self.assertNotIn("Gemini", self.demo.page("report"))
         self.assertEqual(ai.call_count, 3)

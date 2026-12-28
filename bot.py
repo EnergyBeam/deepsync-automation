@@ -8,41 +8,45 @@ from sales import read_sales, render
 
 # Данные для модели берём из учебного файла. Текст из чата в запрос не попадает.
 SCENARIOS = {
-    "report": ("Утренняя сводка", "", {}),
-    "restock": ("📦 После поставки", "Запас контейнеров вырос с 15 до 70 шт. Теперь его хватит ровно на 7 дней.",
+    "report": ("Сводка", "", {}),
+    "restock": ("После поставки", "Контейнеры — 70 шт. вместо 15. Запас на 7 дней.",
                 {("2026-10-06", "BOX-01"): {"stock": 70}}),
-    "spike": ("📈 Скачок расходов", "Расходы на рекламу свечей за 6 октября выросли с 2 100 до 6 000 ₽. "
-              "Дневная ДРР достигла 57,7%.",
+    "spike": ("Рост расходов", "Реклама свечей за 6 октября — 6 000 ₽ вместо 2 100 ₽. ДРР за день — 57,7%.",
               {("2026-10-06", "CANDLE-02"): {"ad_spend": 6000}}),
 }
-RULES = (
-    "Как проверить сводку за 6 октября\n\n"
-    "🔴 Контейнеры. За три дня заказали 10 + 9 + 11 = 30 шт. "
-    "При 10 шт. в день остатка 15 шт. хватит на 1,5 дня. Порог — 7 дней.\n\n"
-    "🟠 Свечи. Доля рекламных расходов (ДРР) — 6 600 / 30 000 = 22%. Цель — 15%. "
-    "Для оценки прибыли нужны ещё себестоимость и комиссии.\n\n"
-    "🟡 Полотенца. В среднем было (18 + 22) / 2 = 20 заказов. Стало 12, спад на 40%. "
-    "Отмечаем спад от 30% при базе от 10 заказов и наличии товара.\n\n"
-    "Почему нет ваз? Среднее дневных процентов даёт 20%, но за весь период "
-    "реклама обошлась в 1 300 ₽ из 10 000 ₽ выручки. Это 13%.\n\n"
-    "Кнопки меняют по одной цифре в исходном примере. Исходный CSV сохраняется."
-)
 COMMANDS = {
-    "report": "Сводка по 12 товарам",
-    "restock": "Что изменится после поставки контейнеров",
-    "spike": "Что изменится при скачке расходов на свечи",
-    "rules": "Проверить расчёты на примерах",
+    "report": "Сводка за 6 октября",
+    "restock": "После поставки контейнеров",
+    "spike": "Рост расходов на рекламу свечей",
+    "rules": "Расчёты за 4–6 октября",
 }
+
+
+def calculations(scenario):
+    stock = "70 шт. / 10 в день = 7 дней" if scenario == "restock" else "15 шт. / 10 в день = 1,5 дня"
+    spend = "10 500 ₽ / 30 000 ₽ = 35%" if scenario == "spike" else "6 600 ₽ / 30 000 ₽ = 22%"
+    return (
+        "<b>Расчёты за 4–6 октября</b>\n\n"
+        f"<b>Запас контейнеров</b>\n{stock}. Минимум — 7 дней.\n\n"
+        "<b>Доля рекламных расходов</b> (цель 15%)\n"
+        f"Свечи — {spend}.\n"
+        "Вазы — 1 300 ₽ / 10 000 ₽ = 13%.\n\n"
+        "<b>Полотенца</b>\n"
+        "4 и 5 октября — 18 и 22 заказа, в среднем 20.\n"
+        "6 октября — 12 заказов (−40%). Порог — 30%."
+    )
 
 
 def keyboard(current):
+    if current == "rules" or current.startswith("rules:"):
+        back = current.partition(":")[2] or "report"
+        return {"inline_keyboard": [[{"text": "К сводке", "callback_data": back}]]}
     rows = []
     if current != "report":
-        rows.append([{"text": "← Исходная сводка", "callback_data": "report"}])
+        rows.append([{"text": "Исходная сводка", "callback_data": "report"}])
     rows.append([{"text": SCENARIOS[k][0], "callback_data": k}
                  for k in ("restock", "spike") if k != current])
-    if current != "rules":
-        rows.append([{"text": "Как это посчитано?", "callback_data": "rules"}])
+    rows.append([{"text": "Расчёты", "callback_data": f"rules:{current}"}])
     return {"inline_keyboard": rows}
 
 
@@ -53,8 +57,8 @@ class Demo:
         self.cache = {}
 
     def page(self, name):
-        if name == "rules":
-            return RULES
+        if name.partition(":")[0] == "rules":
+            return calculations(name.partition(":")[2] or "report")
         # Учебные данные одинаковы для всех. В кэше нет переписки и идентификаторов.
         now = time.monotonic()
         if name in self.cache and self.cache[name][0] > now:
@@ -63,14 +67,13 @@ class Demo:
         day, count, alerts = read_sales(ROOT / "data/sales.csv", changes)
         try:
             actions = ask_gemini(alerts, self.key)
-            source, ttl = "Рекомендации выбраны Gemini", 86400
+            ttl = 86400
         except (ValueError, OSError) as exc:
             logging.warning("Сводка по правилам. %s", exc)
-            actions, source, ttl = {}, "Gemini недоступен · рекомендации по правилам", 3600
-        text = render(day, count, alerts, actions)
+            actions, ttl = {}, 3600
+        text = render(day, count, alerts, actions, html=True)
         if note:
             text = note + "\n\n" + text
-        text += "\n\nУчебный магазин · " + source
         self.cache[name] = now + ttl, text
         return text
 
@@ -94,9 +97,10 @@ class Demo:
             name = command[1:].lower()
             if name == "start":
                 name = "report"
-        if name not in COMMANDS:
+        if name not in COMMANDS and name not in {f"rules:{k}" for k in SCENARIOS}:
             return
-        body = {"chat_id": chat["id"], "text": self.page(name), "reply_markup": keyboard(name)}
+        body = {"chat_id": chat["id"], "text": self.page(name),
+                "parse_mode": "HTML", "reply_markup": keyboard(name)}
         if callback:
             body["message_id"] = message["message_id"]
             return telegram(self.token, "editMessageText", body)

@@ -5,6 +5,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date
+from html import escape
 from pathlib import Path
 
 STOCK_DAYS = 7
@@ -14,14 +15,14 @@ MIN_ORDERS = 10
 TOP = 3
 
 ACTIONS = {
-    "restock": "Уточнить дату пополнения и проверить, приостановлены ли объявления.",
-    "inbound": "Уточнить, придёт ли следующая партия до того, как закончится товар.",
-    "transfer": "Проверить, можно ли перевезти товар с другого склада.",
-    "queries": "Проверить поисковые запросы с расходами без заказов.",
-    "bids": "Сверить последние изменения ставок и бюджета кампании.",
+    "restock": "Уточнить дату поставки и проверить, отключена ли реклама.",
+    "inbound": "Уточнить дату поставки.",
+    "transfer": "Проверить остатки на других складах.",
+    "queries": "Найти запросы с кликами, но без заказов.",
+    "bids": "Проверить ставки и бюджет кампании.",
     "tracking": "Сверить выгрузку заказов с рекламным кабинетом.",
-    "price": "Проверить цену и дату окончания акции.",
-    "listing": "Проверить доступность карточки и сроки доставки для покупателя.",
+    "price": "Сверить цену и сроки акции.",
+    "listing": "Проверить карточку товара и сроки доставки.",
 }
 
 
@@ -124,20 +125,23 @@ def analyze(sku: str, name: str, days: list[Day]) -> Alert | None:
         if stock == 0:
             facts.append("Товар закончился.")
         else:
-            facts.append(f"Осталось {stock} шт. При текущем спросе хватит на {stock_span(cover)}.")
+            facts.append(f"Осталось {number(stock)} шт. на {stock_span(cover)}.")
     if expensive:
         if not revenue:
-            facts.append(f"За 3 дня потрачено {number(spend)} ₽ на рекламу при нулевой выручке.")
+            facts.append(f"Реклама за 3 дня обошлась в {number(spend)} ₽. Выручки нет.")
         else:
             share = number(100 * spend / revenue)
             if share == str(AD_LIMIT):
                 share = f"чуть выше {AD_LIMIT}"
-            prefix = "" if low else f"Реклама за 3 дня — {number(spend)} ₽ из {number(revenue)} ₽. "
-            facts.append(f"{prefix}ДРР {share}% при цели {AD_LIMIT}%.")
+            if low:
+                facts.append(f"ДРР {share}% при цели {AD_LIMIT}%.")
+            else:
+                facts.append(f"За 3 дня на рекламу ушло {number(spend)} ₽ из {number(revenue)} ₽ "
+                             f"выручки ({share}% при цели {AD_LIMIT}%).")
     if drop:
         loss = 100 * (base - orders[-1]) / base
-        facts.append(f"Заказы за день — {orders[-1]} против {number(base)} "
-                     f"в среднем за два предыдущих (−{number(loss)}%).")
+        facts.append(f"Заказы — {orders[-1]} против {number(base)} в среднем "
+                     f"за два предыдущих дня (−{number(loss)}%).")
 
     # Один шаг на товар. Даже при дорогой рекламе сначала разбираемся с дефицитом.
     if stock == 0:
@@ -161,16 +165,17 @@ def analyze(sku: str, name: str, days: list[Day]) -> Alert | None:
     return Alert(sku, name, rank, " ".join(facts), choices, orders, daily)
 
 
-def render(day, count, alerts, actions, limit=TOP):
-    header = f"Сводка за {day:%d.%m.%Y} · проверить {len(alerts)} из {count} позиций"
+def render(day, count, alerts, actions, limit=TOP, *, html=False):
+    header = f"{day:%d.%m.%Y} · Проверить {len(alerts)} из {count} товаров"
     if not alerts:
-        return f"Сводка за {day:%d.%m.%Y} · проверено товаров — {count}. Отклонений нет."
+        return f"{day:%d.%m.%Y} · Отклонений нет."
     blocks = [header]
     for alert in alerts[:limit]:
-        mark = ("🔴", "🟠", "🟠", "🟡")[alert.rank[0]]
-        title = " · ".join(filter(None, [alert.sku, alert.name]))
+        title = f"{alert.name} ({alert.sku})" if alert.name else alert.sku
+        if html:
+            title = f"<b>{escape(title)}</b>"
         action = actions.get(alert.sku, alert.choices[0])
-        blocks.append(f"{mark} {title}\n{alert.facts}\n→ {ACTIONS[action]}")
+        blocks.append(f"{title}\n{alert.facts}\n{ACTIONS[action]}")
     if len(alerts) > limit:
-        blocks.append(f"Ещё позиций в полном отчёте — {len(alerts) - limit}.")
+        blocks.append(f"Остальные позиции в полном отчёте ({len(alerts) - limit}).")
     return "\n\n".join(blocks)
