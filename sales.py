@@ -44,7 +44,8 @@ class Alert:
     daily_ads: list[float | None]
 
 
-def read_sales(path: Path) -> tuple[date, int, list[Alert]]:
+def read_sales(path: Path, changes=None) -> tuple[date, int, list[Alert]]:
+    """Изменения для демо применяются к одной строке в памяти. CSV остаётся прежним."""
     records = defaultdict(dict)
     names = {}
     with path.open(encoding="utf-8-sig", newline="") as file:
@@ -59,6 +60,8 @@ def read_sales(path: Path) -> tuple[date, int, list[Alert]]:
             sku = (row["sku"] or "").strip()
             if not re.fullmatch(r"[\w.-]{1,48}", sku):
                 raise ValueError(f"{location} — некорректный SKU")
+            if changes:
+                row.update(changes.get((row["date"], sku), {}))
             try:
                 day = date.fromisoformat(row["date"] or "")
                 values = [int(row[key]) for key in fields[2:]]
@@ -107,6 +110,7 @@ def analyze(sku: str, name: str, days: list[Day]) -> Alert | None:
     stock = days[-1].stock
     revenue = sum(d.revenue for d in days)
     spend = sum(d.ad_spend for d in days)
+    daily = [round(100 * d.ad_spend / d.revenue, 2) if d.revenue else None for d in days]
     base = sum(orders[:2]) / 2
     facts = []
     # Сравниваем до округления. Один заказ в учебном магазине равен одной штуке.
@@ -145,13 +149,15 @@ def analyze(sku: str, name: str, days: list[Day]) -> Alert | None:
         rank, choices = (1, -spend), ("tracking",)
     elif expensive:
         # Выше товар с большим превышением бюджета в рублях при той же выручке.
-        rank, choices = (2, AD_LIMIT * revenue - 100 * spend), ("queries", "bids")
+        rank = (2, AD_LIMIT * revenue - 100 * spend)
+        # На тесте Gemini предложил проверять скачок ставок при снижении ДРР с 21,3 до 18%.
+        new_high = None not in daily and daily[-1] > max(daily[:2])
+        choices = ("queries", "bids") if new_high else ("queries",)
     elif drop:
         rank = (3, orders[-1] - base)
         choices = ("price", "listing") if orders[-1] else ("listing",)
     else:
         return None
-    daily = [round(100 * d.ad_spend / d.revenue, 2) if d.revenue else None for d in days]
     return Alert(sku, name, rank, " ".join(facts), choices, orders, daily)
 
 

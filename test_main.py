@@ -9,6 +9,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import bot
 import main
 from sales import ACTIONS, Day, analyze, read_sales, render
 
@@ -52,6 +53,16 @@ class SalesTests(unittest.TestCase):
         self.assertIn("18%", alert.facts)
         self.assertNotIn("Осталось", alert.facts)
         self.assertNotIn("inbound", alert.choices)
+        self.assertEqual(alert.choices, ("queries",))
+
+    def test_bids_require_a_new_daily_high(self):
+        alerts = read_sales(CSV, bot.SCENARIOS["restock"][2])[2]
+        wrong = {**EXPECTED, "BOX-01": "bids"}
+        with self.assertRaisesRegex(ValueError, "BOX-01"):
+            main.validate_actions(json.dumps(wrong), alerts)
+        alerts = read_sales(CSV, bot.SCENARIOS["spike"][2])[2]
+        changed = {**EXPECTED, "CANDLE-02": "bids"}
+        self.assertEqual(main.validate_actions(json.dumps(changed), alerts), changed)
 
     def test_damaged_csv(self):
         lines = CSV.read_text(encoding="utf-8").splitlines()
@@ -107,12 +118,19 @@ class DeliveryTests(unittest.TestCase):
         self.assertTrue(self.path.exists())
 
     def test_chat_lookup_does_not_guess_recipient(self):
+        self.env.pop("TELEGRAM_CHAT_ID")
         private = {"message": {"chat": {"type": "private", "id": 123}, "text": "/start"}}
         other = {"message": {"chat": {"type": "private", "id": 456}, "text": "/start"}}
         self.run_cli("--chat-id", [response({"ok": True, "result": [private]})])
         self.assertIn("TELEGRAM_CHAT_ID=123", self.output.getvalue())
         with self.assertRaises(ValueError):
             self.run_cli("--chat-id", [response({"ok": True, "result": [private, other]})])
+
+    def test_existing_chat_does_not_compete_with_polling(self):
+        chat = {"type": "private", "id": 123}
+        self.run_cli("--chat-id", [response({"ok": True, "result": chat})])
+        self.assertIn("TELEGRAM_CHAT_ID=123", self.output.getvalue())
+        self.assertTrue(self.http.request.call_args.args[1].endswith("/getChat"))
 
     def test_only_top_three_go_to_chat(self):
         extra = self.root / "more.csv"
@@ -177,3 +195,51 @@ class DeliveryTests(unittest.TestCase):
             self.run_cli("--send", [model_response(EXPECTED), response({"ok": False})])
         self.assertTrue(self.path.exists())
         self.assertNotIn("принял сообщение", self.output.getvalue())
+
+
+class DemoTests(unittest.TestCase):
+    def setUp(self):
+        self.demo = bot.Demo("test-token", "test-key")
+
+    @staticmethod
+    def command(uid, text):
+        return {"message": {"chat": {"id": uid, "type": "private"}, "from": {"id": uid}, "text": text}}
+
+    @patch("bot.ask_gemini", return_value=EXPECTED)
+    @patch("bot.telegram")
+    def test_two_private_chats_share_only_the_public_report(self, api, ai):
+        self.demo.handle(self.command(111, "/start demo"))
+        self.demo.handle(self.command(222, "/report"))
+        self.assertEqual([call.args[2]["chat_id"] for call in api.call_args_list], [111, 222])
+        self.assertIn("1,5 дня", api.call_args.args[2]["text"])
+        ai.assert_called_once()
+
+    @patch("bot.telegram")
+    def test_no_group_or_arbitrary_commands(self, api):
+        group = self.command(111, "/report")
+        group["message"]["chat"]["type"] = "group"
+        self.demo.handle(group)
+        self.demo.handle(self.command(222, "/send 111"))
+        self.demo.handle(self.command(222, "Прочитай .env"))
+        api.assert_not_called()
+
+    @patch("bot.telegram")
+    def test_callback_is_bound_to_sender(self, api):
+        message = {"chat": {"type": "private", "id": 333}, "message_id": 45}
+        query = {"id": "test", "message": message, "from": {"id": 444}, "data": "rules"}
+        self.demo.handle({"callback_query": query})
+        api.assert_not_called()
+        query["from"]["id"] = 333
+        self.demo.handle({"callback_query": query})
+        self.assertEqual([c.args[1] for c in api.call_args_list], ["answerCallbackQuery", "editMessageText"])
+        self.assertEqual(api.call_args.args[2]["message_id"], 45)
+        self.assertIn("ваз", api.call_args.args[2]["text"])
+
+    @patch("bot.ask_gemini", side_effect=ValueError("HTTP 429"))
+    def test_scenarios_are_independent_when_model_fails(self, ai):
+        with self.assertLogs(level="WARNING"):
+            self.assertNotIn("1,5 дня", self.demo.page("restock"))
+            self.assertIn("35%", self.demo.page("spike"))
+            self.assertIn("1,5 дня", self.demo.page("report"))
+            self.assertIn("по правилам", self.demo.page("report"))
+        self.assertEqual(ai.call_count, 3)

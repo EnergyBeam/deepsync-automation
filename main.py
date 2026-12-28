@@ -27,7 +27,7 @@ def settings():
 
 
 def post(host, path, body, headers=None):
-    connection = http.client.HTTPSConnection(host, timeout=20)
+    connection = http.client.HTTPSConnection(host, timeout=40 if path.endswith("/getUpdates") else 20)
     try:
         connection.request("POST", path, json.dumps(body, ensure_ascii=False).encode(),
                            {"Content-Type": "application/json", **(headers or {})})
@@ -112,7 +112,12 @@ def telegram(token, method, data):
     return reply["result"]
 
 
-def chat_id(token):
+def chat_id(token, configured=None):
+    if configured:
+        chat = telegram(token, "getChat", {"chat_id": configured})
+        if chat.get("type") == "private" and str(chat.get("id")) == str(configured):
+            return chat["id"]
+        raise ValueError("Проверьте TELEGRAM_CHAT_ID в .env — нужен личный чат")
     updates = telegram(token, "getUpdates", {})
     if not isinstance(updates, list):
         raise ValueError("Не удалось получить список чатов Telegram")
@@ -141,7 +146,7 @@ def main():
     token = config.get("TELEGRAM_BOT_TOKEN")
     chat = config.get("TELEGRAM_CHAT_ID")
     if args.chat_id:
-        print(f"TELEGRAM_CHAT_ID={chat_id(token)}")
+        print(f"TELEGRAM_CHAT_ID={chat_id(token, chat)}")
         return 0
     if args.send and not (token and chat):
         raise ValueError("Для отправки заполните TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID в .env")
