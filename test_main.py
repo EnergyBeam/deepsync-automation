@@ -282,6 +282,66 @@ class SupplyTests(unittest.TestCase):
             "id": "test", "from": {"id": uid}, "data": data,
             "message": {"chat": {"id": uid, "type": "private"}, "message_id": 42}}})
 
+    def replace_export(self, dates, updates=None):
+        source = self.folder / "sales.csv"
+        with CSV.open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        mapping = dict(zip(sorted({r["date"] for r in rows}), dates))
+        for row in rows:
+            row["date"] = mapping[row["date"]]
+            if updates:
+                row.update(updates.get((row["sku"], row["date"]), {}))
+        with source.open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=rows[0].keys())
+            writer.writeheader()
+            writer.writerows(reversed(rows))
+        self.demo.inventory.source = source
+
+    def test_dates_and_numbers_follow_replaced_csv(self):
+        self.replace_export(["2028-02-27", "2028-02-28", "2028-02-29"], {
+            ("TOWEL-03", "2028-02-29"): {"orders": 8},
+            ("CANDLE-02", "2028-02-29"): {"ad_spend": 6000},
+            ("BOX-01", "2028-02-29"): {"stock": 35},
+        })
+        self.assertIn("29.02.2028", self.send("/start")["text"])
+        self.assertIn("Остатки на 29 февраля 2028", self.send("/stock")["text"])
+        rules = self.click("rules")["text"]
+        for value in ("27–29 февраля 2028", "27 и 28 февраля", "29 февраля — 8 (−60%)",
+                      "10 500 ₽ / 30 000 ₽ = 35%", "Запас в днях — 3,5"):
+            self.assertIn(value, rules)
+        self.assertIn("−60%", self.send("/report")["text"])
+
+    def test_new_year_and_delivery_history(self):
+        self.replace_export(["2027-12-31", "2028-01-01", "2028-01-02"])
+        self.assertIn("31 декабря 2027 – 2 января 2028", self.send("/rules")["text"])
+        self.assertIn("31 декабря и 1 января", self.send("/rules")["text"])
+        self.assertIn("02.01.2028", self.send("поставка полотенца 50", 2)["text"])
+        path, stock = self.demo.inventory.table(123)
+        self.assertEqual(stock["TOWEL-03"], 272)
+        self.assertIn("2028-01-02,TOWEL-03,12,6000,480,272", path.read_text(encoding="utf-8-sig"))
+        self.replace_export(["2028-01-30", "2028-01-31", "2028-02-01"])
+        self.assertIn("30 января – 1 февраля 2028", self.click("rules")["text"])
+        self.assertIn("Полотенца — 222 шт.", self.click("stock")["text"])
+        self.assertIn("01.02.2028", self.send("/report")["text"])
+        self.replace_export(["2027-12-31", "2028-01-01", "2028-01-02"])
+        self.assertIn("Полотенца — 272 шт.", self.send("/stock")["text"])
+
+    def test_replacing_csv_expires_pending_quantity(self):
+        self.replace_export(["2028-01-01", "2028-01-02", "2028-01-03"])
+        button = self.click("pick:BOX-01")["reply_markup"]["inline_keyboard"][0][1]
+        self.replace_export(["2028-01-02", "2028-01-03", "2028-01-04"])
+        self.assertIsNone(self.click(button["callback_data"]))
+        self.assertIn("Контейнеры — 15 шт.", self.send("/stock")["text"])
+
+    def test_invalid_export_blocks_delivery_until_fixed(self):
+        self.replace_export(["2028-05-01", "2028-05-02", "2028-05-04"])
+        with self.assertLogs(level="WARNING"):
+            self.assertIn("Проверьте данные", self.send("поставка полотенца 50", 2)["text"])
+        self.assertEqual(self.demo.inventory.table(123)[1]["TOWEL-03"], 222)
+        self.replace_export(["2028-05-02", "2028-05-03", "2028-05-04"])
+        self.assertIn("4 мая 2028", self.send("/stock")["text"])
+        self.assertIn("Полотенца — 222 шт.", self.send("/stock")["text"])
+
     def test_delivery_updates_only_last_stock_and_persists(self):
         original = CSV.read_bytes()
         reply = self.send("поставка полотенца 50 штук")

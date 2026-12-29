@@ -1,5 +1,6 @@
 """Интерактивная сводка и приём поставок. Запуск — python bot.py."""
 
+import csv
 import logging
 import os
 import re
@@ -11,31 +12,69 @@ from pathlib import Path
 
 from inventory import Inventory, normalize, quantity
 from main import ROOT, ask_gemini, send_csv, settings, telegram
-from sales import number, read_sales, render
+from sales import AD_LIMIT, DROP_LIMIT, STOCK_DAYS, SalesTable, number, render
 
 COMMANDS = {
     "report": "Сводка с учётом поставок",
     "supply": "Принять поставку",
     "stock": "Остатки по товарам",
     "csv": "Скачать таблицу",
-    "rules": "Расчёты за 4–6 октября",
+    "rules": "Расчёты по текущей выгрузке",
 }
 QUICK = (10, 50, 100)
+MONTHS = ("января", "февраля", "марта", "апреля", "мая", "июня",
+          "июля", "августа", "сентября", "октября", "ноября", "декабря")
 
 
-def calculations(stock):
-    boxes = stock["BOX-01"]
-    return (
-        "<b>Расчёты за 4–6 октября</b>\n\n"
-        f"<b>Контейнеры</b>\nНа складе {number(boxes)} шт., в среднем 10 заказов в день.\n"
-        f"Запас в днях — {number(boxes / 10)}. Минимум — 7.\n\n"
-        "<b>Доля рекламных расходов</b> (цель 15%)\n"
-        "Свечи — 6 600 ₽ / 30 000 ₽ = 22%.\n"
-        "Вазы — 1 300 ₽ / 10 000 ₽ = 13%.\n\n"
-        f"<b>Полотенца</b> · на складе {number(stock['TOWEL-03'])} шт.\n"
-        "4 и 5 октября — 18 и 22 заказа, в среднем 20.\n"
-        "6 октября — 12 заказов (−40%). Порог — 30%."
-    )
+def date_label(day, *, year=True):
+    label = f"{day.day} {MONTHS[day.month - 1]}"
+    return f"{label} {day.year}" if year else label
+
+
+def period_label(first, last):
+    if (first.year, first.month) == (last.year, last.month):
+        return f"{first.day}–{date_label(last)}"
+    return f"{date_label(first, year=first.year != last.year)} – {date_label(last)}"
+
+
+def calculations(sales: SalesTable, stock):
+    first, second, last = sales.dates
+    title = f"<b>Расчёты за {period_label(first, last)}</b>"
+    products = sales.products
+
+    def label(sku):
+        return escape(sales.names[sku] or sku)
+
+    # В другой выгрузке может не быть артикулов учебного магазина.
+    item = "BOX-01" if "BOX-01" in products else next(iter(products))
+    sold = sum(d.orders for d in products[item])
+    cover = number(stock[item] * len(sales.dates) / sold) if sold else "нет заказов"
+    balance = (f"<b>{label(item)}</b>\nНа складе {number(stock[item])} шт. "
+               f"Заказов в день — {number(sold / len(sales.dates))}.\n"
+               f"Запас в днях — {cover}. Минимум — {STOCK_DAYS}.")
+
+    ads = [f"<b>Доля рекламных расходов</b> (цель {AD_LIMIT}%)"]
+    examples = [sku for sku in ("CANDLE-02", "VASE-04") if sku in products]
+    for sku in examples or list(products)[:2]:
+        spend = sum(d.ad_spend for d in products[sku])
+        revenue = sum(d.revenue for d in products[sku])
+        ratio = f" / {number(revenue)} ₽ = {number(100 * spend / revenue)}%" if revenue else ", выручки нет"
+        ads.append(f"{label(sku)} — {number(spend)} ₽{ratio}.")
+
+    item = "TOWEL-03" if "TOWEL-03" in products else next(iter(products))
+    a, b, current = (d.orders for d in products[item])
+    base = (a + b) / 2
+    change = ""
+    if base:
+        delta = (current - base) * 100 / base
+        sign = "−" if delta < 0 else "+" if delta > 0 else ""
+        change = f" ({sign}{number(abs(delta))}%)"
+    start = first.day if first.month == second.month else date_label(first, year=False)
+    orders = (f"<b>{label(item)}</b> · на складе {number(stock[item])} шт.\n"
+              f"Заказы за {start} и {date_label(second, year=False)} "
+              f"— {number(a)} и {number(b)}, в среднем {number(base)}.\n"
+              f"{date_label(last, year=False)} — {number(current)}{change}. Порог снижения — {DROP_LIMIT}%.")
+    return "\n\n".join([title, balance, "\n".join(ads), orders])
 
 
 def button(text, data):
@@ -75,8 +114,8 @@ class Demo:
         return actions
 
     def report(self, chat):
-        path, stock = self.inventory.table(chat)
-        day, count, alerts = read_sales(path)
+        _, stock = self.inventory.table(chat)
+        day, count, alerts = self.inventory.sales.summary(stock)
         actions = self.recommendations(alerts)
         for a in alerts:
             shown = stock[a.sku]
@@ -155,11 +194,13 @@ class Demo:
         if name == "stock":
             stock = self.inventory.table(chat)[1]
             lines = [f"{escape(title)} — {number(stock[sku])} шт." for sku, title in self.inventory.catalog.items()]
-            return "<b>Остатки на 6 октября</b>\n\n" + "\n".join(lines), [
+            latest = date_label(self.inventory.sales.dates[-1])
+            return f"<b>Остатки на {latest}</b>\n\n" + "\n".join(lines), [
                 [button("Принять поставку", "supply"), button("Скачать CSV", "csv")],
                 [button("К сводке", "report")]]
         if name == "rules":
-            return calculations(self.inventory.table(chat)[1]), [[button("К сводке", "report")]]
+            stock = self.inventory.table(chat)[1]
+            return calculations(self.inventory.sales, stock), [[button("К сводке", "report")]]
         if name == "report":
             return self.report(chat), report_buttons()
         return None
@@ -172,6 +213,17 @@ class Demo:
         uid = chat.get("id")
         if chat.get("type") != "private" or not uid or sender.get("is_bot") or sender.get("id") != uid:
             return
+        try:
+            if self.inventory.refresh():
+                # Выбор количества и рекомендации относятся к предыдущей выгрузке.
+                self.pending.clear()
+                self.cache.clear()
+        except (OSError, ValueError, csv.Error):
+            logging.warning("Не удалось прочитать выгрузку продаж.")
+            error = "Не удалось прочитать CSV. Проверьте данные за три дня подряд."
+            if callback:
+                return telegram(self.token, "answerCallbackQuery", {"callback_query_id": callback["id"], "text": error})
+            return telegram(self.token, "sendMessage", {"chat_id": uid, "text": error})
         if callback:
             name = callback.get("data") or ""
             if name == "rules:report":  # Кнопка «Расчёты» в старых сводках.

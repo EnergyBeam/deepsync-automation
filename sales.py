@@ -1,9 +1,10 @@
 """Проверка трёх закрытых дней, расчёт сигналов и текст для менеджера."""
 
 import csv
+import io
 import re
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from html import escape
 from pathlib import Path
@@ -45,10 +46,31 @@ class Alert:
     daily_ads: list[float | None]
 
 
-def read_sales(path: Path) -> tuple[date, int, list[Alert]]:
+@dataclass
+class SalesTable:
+    dates: list[date]
+    products: dict[str, list[Day]]
+    names: dict[str, str]
+    rows: list[dict]
+
+    def summary(self, stock=None) -> tuple[date, int, list[Alert]]:
+        alerts = []
+        for sku, days in self.products.items():
+            if stock is not None:
+                days = [*days[:-1], replace(days[-1], stock=stock[sku])]
+            alert = analyze(sku, self.names[sku], days)
+            if alert:
+                alerts.append(alert)
+        alerts.sort(key=lambda a: (a.rank, a.sku))
+        return self.dates[-1], len(self.products), alerts
+
+
+def parse_sales(data: bytes) -> SalesTable:
+    """Проверяем одну выгрузку для сводки, расчётов и учёта поставок."""
     records = defaultdict(dict)
     names = {}
-    with path.open(encoding="utf-8-sig", newline="") as file:
+    raw_rows = []
+    with io.StringIO(data.decode("utf-8-sig"), newline="") as file:
         reader = csv.DictReader(file, strict=True)
         fields = ["date", "sku", "orders", "revenue", "ad_spend", "stock"]
         if not reader.fieldnames or not set(fields).issubset(reader.fieldnames):
@@ -69,6 +91,8 @@ def read_sales(path: Path) -> tuple[date, int, list[Alert]]:
                 raise ValueError(f"{location} — лишнее поле или отрицательное значение")
             if day in records[sku]:
                 raise ValueError(f"{location} — повтор {sku} за {day}")
+            row.update(date=day.isoformat(), sku=sku)
+            raw_rows.append(row)
             records[sku][day] = Day(*values)
             if day == max(records[sku]):
                 names[sku] = " ".join((row.get("name") or "").split())[:60]
@@ -76,16 +100,17 @@ def read_sales(path: Path) -> tuple[date, int, list[Alert]]:
     days = sorted({d for rows in records.values() for d in rows})
     if len(days) != 3 or (days[-1] - days[0]).days != 2:
         raise ValueError("Нужны три полных дня подряд")
-    alerts = []
+    products = {}
     for sku, rows in records.items():
         for d in days:
             if d not in rows:
                 raise ValueError(f"Нет строки для {sku} за {d}")
-        alert = analyze(sku, names[sku], [rows[d] for d in days])
-        if alert:
-            alerts.append(alert)
-    alerts.sort(key=lambda a: (a.rank, a.sku))
-    return days[-1], len(records), alerts
+        products[sku] = [rows[d] for d in days]
+    return SalesTable(days, products, names, raw_rows)
+
+
+def read_sales(path: Path) -> tuple[date, int, list[Alert]]:
+    return parse_sales(path.read_bytes()).summary()
 
 
 def number(value):

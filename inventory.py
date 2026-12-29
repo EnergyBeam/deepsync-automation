@@ -8,6 +8,8 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from sales import parse_sales
+
 
 ALIASES = {
     "BOX-01": ("контейнер", "контейнеров"),
@@ -43,17 +45,8 @@ class Inventory:
         self.folder = folder
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db = folder / "deliveries.sqlite3"
-        with source.open(encoding="utf-8-sig", newline="") as stream:
-            self.rows = list(csv.DictReader(stream))
-        self.day = max(row["date"] for row in self.rows)
-        self.catalog = {r["sku"]: r["name"] for r in self.rows if r["date"] == self.day}
-        self.initial = {r["sku"]: int(r["stock"]) for r in self.rows if r["date"] == self.day}
-        self.lookup = {}
-        for sku, name in self.catalog.items():
-            for word in (sku, name, *ALIASES.get(sku, ())):
-                key = normalize(word)
-                if self.lookup.setdefault(key, sku) != sku:
-                    self.lookup[key] = None  # при совпадении названий нужен артикул
+        self._data = None
+        self.refresh()
         with closing(sqlite3.connect(self.db)) as db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS deliveries (
@@ -62,6 +55,25 @@ class Inventory:
                     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
                     PRIMARY KEY (chat, event)
                 )""")
+
+    def refresh(self):
+        # Небольшой CSV читаем целиком. Меняем данные только после успешной проверки.
+        data = self.source.read_bytes()
+        if data == self._data:
+            return False
+        sales = parse_sales(data)
+        self.sales = sales
+        self.day = sales.dates[-1].isoformat()
+        self.catalog = {sku: name or sku for sku, name in sales.names.items()}
+        self.initial = {sku: days[-1].stock for sku, days in sales.products.items()}
+        self.lookup = {}
+        for sku, name in self.catalog.items():
+            for word in (sku, name, *ALIASES.get(sku, ())):
+                key = normalize(word)
+                if self.lookup.setdefault(key, sku) != sku:
+                    self.lookup[key] = None  # при совпадении названий нужен артикул
+        self._data = data
+        return True
 
     def parse(self, text):
         text = normalize(text).rstrip(".!")
@@ -91,7 +103,7 @@ class Inventory:
                 """, (chat, self.day)))
         current = {}
         rows = []
-        for original in self.rows:
+        for original in self.sales.rows:
             row = dict(original, received=0)
             if row["date"] == self.day:
                 sku = row["sku"]
