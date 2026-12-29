@@ -15,13 +15,15 @@ import main
 from sales import ACTIONS, Day, analyze, read_sales, render
 
 CSV = main.ROOT / "data/sales.csv"
+with CSV.open(encoding="utf-8-sig", newline="") as sample:
+    LAST_DATE = max(row["date"] for row in csv.DictReader(sample))
 EXPECTED = {"BOX-01": "inbound", "CANDLE-02": "queries", "TOWEL-03": "price"}
 
 
 class SalesTests(unittest.TestCase):
     def test_sample(self):
         day, count, alerts = read_sales(CSV)
-        self.assertEqual((day.isoformat(), count), ("2026-10-06", 12))
+        self.assertEqual((day.isoformat(), count), (LAST_DATE, 12))
         self.assertEqual([a.sku for a in alerts], list(EXPECTED))
         text = render(day, count, alerts, {})
         for value in ("1,5 дня", "18%", "6 600 ₽ из 30 000 ₽", "22%", "−40%"):
@@ -97,7 +99,7 @@ class DeliveryTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         shutil.copy(main.ROOT / "prompt.md", self.root)
-        self.path = self.root / "reports/2026-10-06.txt"
+        self.path = self.root / "reports" / f"{LAST_DATE}.txt"
         self.env = {"GEMINI_API_KEY": "test-key", "TELEGRAM_BOT_TOKEN": "test-token",
                     "TELEGRAM_CHAT_ID": "123"}
         self.sent = response({"ok": True, "result": {"message_id": 42}})
@@ -140,7 +142,7 @@ class DeliveryTests(unittest.TestCase):
         short = self.path.read_text(encoding="utf-8")
         self.assertLess(short.index("VASE-04"), short.index("BOX-01"))
         self.assertNotIn("TOWEL-03", short)
-        self.assertIn("TOWEL-03", self.path.with_name("2026-10-06-all.txt").read_text(encoding="utf-8"))
+        self.assertIn("TOWEL-03", self.path.with_name(f"{LAST_DATE}-all.txt").read_text(encoding="utf-8"))
 
     def test_gemini_preview_never_delivers(self):
         self.assertEqual(self.run_cli("--gemini", [model_response(EXPECTED)]), 0)
