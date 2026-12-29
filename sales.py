@@ -45,8 +45,7 @@ class Alert:
     daily_ads: list[float | None]
 
 
-def read_sales(path: Path, changes=None) -> tuple[date, int, list[Alert]]:
-    """Изменения для демо применяются к одной строке в памяти. CSV остаётся прежним."""
+def read_sales(path: Path) -> tuple[date, int, list[Alert]]:
     records = defaultdict(dict)
     names = {}
     with path.open(encoding="utf-8-sig", newline="") as file:
@@ -61,8 +60,6 @@ def read_sales(path: Path, changes=None) -> tuple[date, int, list[Alert]]:
             sku = (row["sku"] or "").strip()
             if not re.fullmatch(r"[\w.-]{1,48}", sku):
                 raise ValueError(f"{location} — некорректный SKU")
-            if changes:
-                row.update(changes.get((row["date"], sku), {}))
             try:
                 day = date.fromisoformat(row["date"] or "")
                 values = [int(row[key]) for key in fields[2:]]

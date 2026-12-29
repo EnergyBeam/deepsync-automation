@@ -19,30 +19,18 @@ COMMANDS = {
     "stock": "Остатки по товарам",
     "csv": "Скачать таблицу",
     "rules": "Расчёты за 4–6 октября",
-    "restock": "Пример с поставкой 55 контейнеров",
-    "spike": "Пример с ростом расходов на рекламу",
 }
-SCENARIOS = ("report", "restock", "spike")
 QUICK = (10, 50, 100)
 
 
-def scenario_changes(name, stock):
-    if name == "restock":
-        return {("2026-10-06", "BOX-01"): {"stock": stock["BOX-01"] + 55}}
-    if name == "spike":
-        return {("2026-10-06", "CANDLE-02"): {"ad_spend": 6000}}
-    return {}
-
-
-def calculations(scenario, stock):
-    boxes = stock["BOX-01"] + (55 if scenario == "restock" else 0)
-    spend = "10 500 ₽ / 30 000 ₽ = 35%" if scenario == "spike" else "6 600 ₽ / 30 000 ₽ = 22%"
+def calculations(stock):
+    boxes = stock["BOX-01"]
     return (
         "<b>Расчёты за 4–6 октября</b>\n\n"
         f"<b>Контейнеры</b>\nНа складе {number(boxes)} шт., в среднем 10 заказов в день.\n"
         f"Запас в днях — {number(boxes / 10)}. Минимум — 7.\n\n"
         "<b>Доля рекламных расходов</b> (цель 15%)\n"
-        f"Свечи — {spend}.\n"
+        "Свечи — 6 600 ₽ / 30 000 ₽ = 22%.\n"
         "Вазы — 1 300 ₽ / 10 000 ₽ = 13%.\n\n"
         f"<b>Полотенца</b> · на складе {number(stock['TOWEL-03'])} шт.\n"
         "4 и 5 октября — 18 и 22 заказа, в среднем 20.\n"
@@ -54,16 +42,9 @@ def button(text, data):
     return {"text": text, "callback_data": data}
 
 
-def keyboard(current):
-    if current.partition(":")[0] == "rules":
-        back = current.partition(":")[2] or "report"
-        return {"inline_keyboard": [[button("К сводке", back)]]}
-    if current == "report":
-        rows = [[button("Принять поставку", "supply"), button("Остатки", "stock")],
-                [button("Примеры", "examples"), button("Расчёты", "rules:report")]]
-    else:
-        rows = [[button("К сводке", "report"), button("Расчёты", f"rules:{current}")]]
-    return {"inline_keyboard": rows}
+def report_buttons():
+    return [[button("Принять поставку", "supply"), button("Остатки", "stock")],
+            [button("Скачать CSV", "csv"), button("Расчёты", "rules")]]
 
 
 class Demo:
@@ -93,23 +74,15 @@ class Demo:
         self.cache[key] = (now + ttl, actions)
         return actions
 
-    def page(self, name, chat=0):
+    def report(self, chat):
         path, stock = self.inventory.table(chat)
-        if name.partition(":")[0] == "rules":
-            return calculations(name.partition(":")[2] or "report", stock)
-        changes = scenario_changes(name, stock)
-        day, count, alerts = read_sales(path, changes)
+        day, count, alerts = read_sales(path)
         actions = self.recommendations(alerts)
         for a in alerts:
-            shown = changes.get((day.isoformat(), a.sku), {}).get("stock", stock[a.sku])
+            shown = stock[a.sku]
             if a.rank[0] != 0 and shown != self.inventory.initial[a.sku]:
                 a.facts = f"На складе {number(shown)} шт. " + a.facts
-        text = render(day, count, alerts, actions, html=True)
-        if name == "restock":
-            return f"Пример · Ещё 55 контейнеров\n\n{text}"
-        if name == "spike":
-            return f"Пример · Расходы на свечи выросли с 2 100 до 6 000 ₽. ДРР за день — 57,7%.\n\n{text}"
-        return text
+        return render(day, count, alerts, actions, html=True)
 
     def products(self, chat, title="Какой товар поступил?"):
         stock = self.inventory.table(chat)[1]
@@ -137,7 +110,7 @@ class Demo:
             note = f"<b>{title}</b> · поставка принята\n{number(current - qty)} + {number(qty)} = {number(current)} шт."
         else:
             note = "Эта поставка уже учтена."
-        return note + "\n\n" + self.page("report", chat), keyboard("report")["inline_keyboard"]
+        return note + "\n\n" + self.report(chat), report_buttons()
 
     def selection(self, chat):
         pending = self.pending.get(chat)
@@ -185,13 +158,10 @@ class Demo:
             return "<b>Остатки на 6 октября</b>\n\n" + "\n".join(lines), [
                 [button("Принять поставку", "supply"), button("Скачать CSV", "csv")],
                 [button("К сводке", "report")]]
-        if name == "examples":
-            return "Как изменится сводка?", [
-                [button("Ещё 55 контейнеров", "restock")],
-                [button("Рост расходов на рекламу", "spike")],
-                [button("К сводке", "report")]]
-        if name in COMMANDS or name in {f"rules:{k}" for k in SCENARIOS}:
-            return self.page(name, chat), keyboard(name)["inline_keyboard"]
+        if name == "rules":
+            return calculations(self.inventory.table(chat)[1]), [[button("К сводке", "report")]]
+        if name == "report":
+            return self.report(chat), report_buttons()
         return None
 
     def handle(self, update):
@@ -204,6 +174,8 @@ class Demo:
             return
         if callback:
             name = callback.get("data") or ""
+            if name == "rules:report":  # Кнопка «Расчёты» в старых сводках.
+                name = "rules"
             ack = {"callback_query_id": callback["id"]}
             if name.startswith("qty:"):
                 pending = self.selection(uid)
@@ -213,6 +185,12 @@ class Demo:
                 telegram(self.token, "answerCallbackQuery", ack)
             except ValueError:
                 logging.warning("Не удалось подтвердить нажатие кнопки.")
+            if name not in COMMANDS and not name.startswith(("pick:", "qty:")):
+                # Устаревшие кнопки заменяем ссылкой на текущую сводку.
+                return telegram(self.token, "editMessageReplyMarkup", {
+                    "chat_id": uid, "message_id": message["message_id"],
+                    "reply_markup": {"inline_keyboard": [[button("К сводке", "report")]]},
+                })
         else:
             text = normalize(message.get("text", ""))
             command = re.split(r"[\s,:]+", text, 1)[0].split("@", 1)[0]
@@ -222,7 +200,9 @@ class Demo:
                 name = "report"
             elif command == "остатки":
                 name = "stock"
-            elif command.startswith("/") and command[1:] in COMMANDS:
+            elif command.startswith("/"):
+                if command[1:] not in COMMANDS:
+                    return
                 name = command[1:]
             elif text and (self.selection(uid) or re.fullmatch(r"[+-]?[0-9]+", text)):
                 name = "amount"

@@ -48,7 +48,7 @@ class SalesTests(unittest.TestCase):
         self.assertEqual(out.facts, "Товар закончился.")
         self.assertEqual(out.choices, ("restock",))
 
-    def test_restock_keeps_ad_warning(self):
+    def test_delivery_keeps_ad_warning(self):
         days = [Day(10, 6000, 900, 35), Day(9, 5400, 1150, 26), Day(11, 6600, 1190, 70)]
         alert = analyze("BOX-01", "", days)
         self.assertIn("18%", alert.facts)
@@ -57,13 +57,12 @@ class SalesTests(unittest.TestCase):
         self.assertEqual(alert.choices, ("queries",))
 
     def test_bids_require_a_new_daily_high(self):
-        alerts = read_sales(CSV, bot.scenario_changes("restock", {"BOX-01": 15}))[2]
-        wrong = {**EXPECTED, "BOX-01": "bids"}
+        falling = [Day(10, 6000, 900, 35), Day(9, 5400, 1150, 26), Day(11, 6600, 1190, 70)]
+        rising = [Day(25, 10000, 2100, 290), Day(24, 9600, 2400, 266), Day(26, 10400, 6000, 240)]
         with self.assertRaisesRegex(ValueError, "BOX-01"):
-            main.validate_actions(json.dumps(wrong), alerts)
-        alerts = read_sales(CSV, bot.scenario_changes("spike", {}))[2]
-        changed = {**EXPECTED, "CANDLE-02": "bids"}
-        self.assertEqual(main.validate_actions(json.dumps(changed), alerts), changed)
+            main.validate_actions('{"BOX-01":"bids"}', [analyze("BOX-01", "", falling)])
+        actions = {"CANDLE-02": "bids"}
+        self.assertEqual(main.validate_actions(json.dumps(actions), [analyze("CANDLE-02", "", rising)]), actions)
 
     def test_damaged_csv(self):
         lines = CSV.read_text(encoding="utf-8").splitlines()
@@ -239,27 +238,26 @@ class DemoTests(unittest.TestCase):
         self.assertEqual(api.call_args.args[2]["message_id"], 45)
         self.assertIn("Вазы — 1 300 ₽ / 10 000 ₽ = 13%", api.call_args.args[2]["text"])
 
-    def test_calculations_follow_selected_scenario(self):
-        for scenario, expected in (("report", "6 600 ₽ / 30 000 ₽ = 22%"),
-                                   ("restock", "На складе 70 шт."),
-                                   ("spike", "10 500 ₽ / 30 000 ₽ = 35%")):
-            with self.subTest(scenario=scenario):
-                button = next(b for row in bot.keyboard(scenario)["inline_keyboard"]
-                              for b in row if b["callback_data"].startswith("rules:"))
-                callback = button["callback_data"]
-                self.assertIn(expected, self.demo.page(callback))
-                back = bot.keyboard(callback)["inline_keyboard"][0][0]
-                self.assertEqual(back["callback_data"], scenario)
+    @patch("bot.ask_gemini")
+    @patch("bot.telegram")
+    def test_removed_commands_are_ignored(self, api, ai):
+        self.assertEqual(set(bot.COMMANDS), {"report", "supply", "stock", "csv", "rules"})
+        for text in ("/restock", "/spike", "/restock@managetest_helper_bot", "/spike 6000"):
+            self.demo.handle(self.command(111, text))
+        api.assert_not_called()
+        ai.assert_not_called()
 
     @patch("bot.ask_gemini", side_effect=ValueError("HTTP 429"))
-    def test_scenarios_are_independent_when_model_fails(self, ai):
+    def test_report_uses_current_stock_when_model_fails(self, ai):
         with self.assertLogs(level="WARNING"):
-            self.assertNotIn("1,5 дня", self.demo.page("restock"))
-            self.assertIn("35%", self.demo.page("spike"))
-            self.assertIn("1,5 дня", self.demo.page("report"))
-            self.assertIn(ACTIONS["inbound"], self.demo.page("report"))
-            self.assertNotIn("Gemini", self.demo.page("report"))
-        self.assertEqual(ai.call_count, 3)
+            self.assertIn("1,5 дня", self.demo.report(111))
+            self.assertIn(ACTIONS["inbound"], self.demo.report(111))
+            self.demo.inventory.receive(111, "msg:2", "BOX-01", 55)
+            self.assertIn("На складе 70 шт.", self.demo.report(111))
+            self.assertNotIn("1,5 дня", self.demo.report(111))
+            self.assertIn("1,5 дня", self.demo.report(222))
+            self.assertNotIn("Gemini", self.demo.report(111))
+        self.assertEqual(ai.call_count, 2)
 
 
 class SupplyTests(unittest.TestCase):
@@ -311,17 +309,31 @@ class SupplyTests(unittest.TestCase):
         self.assertIn("275 + 7 = 282 шт.", reply["text"])
         self.assertEqual(self.demo.inventory.table(123)[1]["TOWEL-03"], 282)
 
-    def test_stock_warning_and_demo_refresh(self):
+    def test_report_buttons_and_calculations(self):
+        menu = self.send("/start")["reply_markup"]["inline_keyboard"]
+        self.assertEqual([b["callback_data"] for row in menu for b in row],
+                         ["supply", "stock", "csv", "rules"])
+        rules = self.click("rules")
+        self.assertIn("6 600 ₽ / 30 000 ₽ = 22%", rules["text"])
+        self.assertEqual(self.click("rules:report")["text"], rules["text"])
+        back = rules["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.assertEqual(self.click(back)["reply_markup"]["inline_keyboard"], menu)
+
+    def test_old_buttons_only_offer_return_to_report(self):
+        for data in ("examples", "restock", "spike", "rules:restock", "rules:spike"):
+            result = self.click(data)
+            self.assertEqual(self.api.call_args.args[1], "editMessageReplyMarkup")
+            self.assertEqual(result["reply_markup"]["inline_keyboard"], [[bot.button("К сводке", "report")]])
+        self.assertEqual(self.demo.inventory.table(123)[0], CSV)
+
+    def test_stock_warning_and_report_refresh(self):
         self.assertIn("1,5 дня", self.send("/start")["text"])
         result = self.send("поставка контейнеры 55", 2)["text"]
         self.assertNotIn("1,5 дня", result)
         self.assertIn("18% при цели 15%", result)
         self.assertIn("На складе 70 шт.", self.send("/report")["text"])
         self.assertIn("На складе 70 шт.", self.send("/rules")["text"])
-        example = self.send("/restock")["text"]
-        self.assertIn("На складе 125 шт.", example)
-        self.assertNotIn("На складе 70 шт.", example)
-        self.assertIn("70 шт.", self.send("/spike")["text"])
+        self.assertIn("На складе 70 шт.", self.click("rules")["text"])
         self.assertIn("1,5 дня", self.send("/report", uid=456)["text"])
         self.assertEqual(self.demo.inventory.table(123)[1]["BOX-01"], 70)
 
