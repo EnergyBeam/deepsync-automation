@@ -6,6 +6,7 @@ import json
 import shutil
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -30,6 +31,17 @@ class SalesTests(unittest.TestCase):
             self.assertIn(value, text)
         self.assertEqual(text.count("BOX-01"), 1)
         self.assertEqual(alerts[0].choices, ("inbound",))
+
+    def test_only_recommendations_have_highlighted_blocks(self):
+        day, count, alerts = read_sales(CSV)
+        alerts[0].name = "Набор <2> & крышки"
+        alerts[0].facts = "Запас < 7 дней."
+        text = render(day, count, alerts, EXPECTED, html=True)
+        doc = ET.fromstring(f"<report>{text}</report>")
+        self.assertEqual([b.text for b in doc.findall("blockquote/b")],
+                         [ACTIONS[EXPECTED[a.sku]] for a in alerts])
+        self.assertEqual("".join(doc.itertext()), render(day, count, alerts, EXPECTED))
+        self.assertNotIn("<blockquote>", render(day, count, [], {}, html=True))
 
     def test_aggregate_ratio_not_mean_of_percentages(self):
         vase = [Day(2, 1000, 400, 78), Day(8, 4000, 400, 70), Day(10, 5000, 500, 60)]
@@ -170,9 +182,12 @@ class DeliveryTests(unittest.TestCase):
         self.assertNotIn("VASE-04", ai.args[2].decode())
         self.assertIn("57.69", ai.args[2].decode())
         self.assertEqual(tg.args[1], "/bottest-token/sendMessage")
-        message = json.loads(tg.args[2])["text"]
-        self.assertEqual(message, self.path.read_text(encoding="utf-8").strip())
-        self.assertIn(ACTIONS["bids"], message)
+        payload = json.loads(tg.args[2])
+        self.assertEqual(payload["parse_mode"], "HTML")
+        message = payload["text"]
+        doc = ET.fromstring(f"<report>{message}</report>")
+        self.assertEqual("".join(doc.itertext()), self.path.read_text(encoding="utf-8").strip())
+        self.assertIn(f'<blockquote><b>{ACTIONS["bids"]}</b></blockquote>', message)
         self.assertIn("35%", message)
         self.assertNotIn("test-token", self.output.getvalue())
 
@@ -380,6 +395,14 @@ class SupplyTests(unittest.TestCase):
         self.assertEqual(self.click("rules:report")["text"], rules["text"])
         back = rules["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
         self.assertEqual(self.click(back)["reply_markup"]["inline_keyboard"], menu)
+
+    def test_recommendations_stay_highlighted_after_delivery_and_navigation(self):
+        for reply in (self.send("/start"), self.send("/report"),
+                      self.send("поставка контейнеры 55", 2), self.click("report")):
+            self.assertEqual(reply["parse_mode"], "HTML")
+            self.assertEqual(reply["text"].count("<blockquote><b>"), 3)
+            self.assertIn(f'<blockquote><b>{ACTIONS["queries"]}</b></blockquote>', reply["text"])
+        self.assertNotIn("<blockquote>", self.click("rules")["text"])
 
     def test_old_buttons_only_offer_return_to_report(self):
         for data in ("examples", "restock", "spike", "rules:restock", "rules:spike"):

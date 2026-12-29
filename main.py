@@ -187,7 +187,9 @@ def main():
         (directory / f"{day}-all.txt").write_text(full + "\n", encoding="utf-8")
     print(f"\n{message}\n\nКопия — {path}")
     if args.send:
-        result = telegram(token, "sendMessage", {"chat_id": chat, "text": message})
+        result = telegram(token, "sendMessage", {
+            "chat_id": chat, "text": render(day, count, alerts, actions, html=True), "parse_mode": "HTML",
+        })
         if not isinstance(result, dict) or not result.get("message_id"):
             raise ValueError("Отправка не подтверждена. Проверьте чат перед повтором.")
         print(f"Telegram принял сообщение № {result['message_id']}.")

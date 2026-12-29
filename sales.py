@@ -194,10 +194,13 @@ def render(day, count, alerts, actions, limit=TOP, *, html=False):
     blocks = [header]
     for alert in alerts[:limit]:
         title = f"{alert.name} ({alert.sku})" if alert.name else alert.sku
+        facts = alert.facts
+        recommendation = ACTIONS[actions.get(alert.sku, alert.choices[0])]
         if html:
             title = f"<b>{escape(title)}</b>"
-        action = actions.get(alert.sku, alert.choices[0])
-        blocks.append(f"{title}\n{alert.facts}\n{ACTIONS[action]}")
+            facts = escape(facts)
+            recommendation = f"<blockquote><b>{escape(recommendation)}</b></blockquote>"
+        blocks.append(f"{title}\n{facts}\n{recommendation}")
     if len(alerts) > limit:
         blocks.append(f"Остальные позиции в полном отчёте ({len(alerts) - limit}).")
     return "\n\n".join(blocks)
